@@ -1,0 +1,699 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Dimensions,
+  Image,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Audio } from 'expo-av';
+
+const { width: SW, height: SH } = Dimensions.get('window');
+
+// ─── Game constants ──────────────────────────────────────────────────────────
+const BIRD_X = 85;
+const BIRD_SIZE = 62;
+const PIPE_WIDTH = 80;
+const PIPE_GAP = 188;
+const GROUND_H = 68;
+const PLAY_H = SH - GROUND_H;
+const GRAVITY = 0.43;
+const FLAP_V = -9.2;
+const BASE_SPEED = 2.4;
+const BG_SPEED = 0.75;
+const ENEMY_SPEED = 1.6;
+const BALL_SPEED = 9;
+const ENEMY_SIZE = 42;
+const BALL_SIZE = 38;
+
+type Phase = 'idle' | 'playing' | 'dead';
+
+interface Pipe {
+  id: number;
+  x: number;
+  topH: number;
+  hasShot: boolean;
+}
+
+interface EProj {
+  id: number;
+  x: number;
+  y: number;
+  active: boolean;
+}
+
+interface BProj {
+  id: number;
+  x: number;
+  y: number;
+  active: boolean;
+  fading: boolean;
+}
+
+// Pure helper – creates a new pipe off the right edge of the screen
+function makePipe(): Pipe {
+  const minH = 90;
+  const maxH = PLAY_H - PIPE_GAP - 110;
+  return {
+    id: Date.now() + Math.random(),
+    x: SW + 90,
+    topH: Math.random() * (maxH - minH) + minH,
+    hasShot: false,
+  };
+}
+
+export default function MessiBirdGame() {
+  const insets = useSafeAreaInsets();
+
+  // ── All game state lives in refs so the loop never triggers re-renders ──
+  const phaseRef = useRef<Phase>('idle');
+  const bY = useRef(PLAY_H / 2 - BIRD_SIZE / 2);
+  const bV = useRef(0);
+  const bA = useRef(0);           // rotation angle
+  const pipes = useRef<Pipe[]>([]);
+  const spawnCD = useRef(30);      // frames until next pipe
+  const eProjRef = useRef<EProj | null>(null);
+  const bProjRef = useRef<BProj | null>(null);
+  const scoreRef = useRef(0);
+  const passedRef = useRef(0);    // total pipes cleared
+  const framesRef = useRef(0);
+  const speedRef = useRef(BASE_SPEED);
+  const bg1 = useRef(0);
+  const bg2 = useRef(SW);
+  const loopRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // ── React state – only for things that drive visual updates ──
+  const [phase, setPhase] = useState<Phase>('idle');
+  const [score, setScore] = useState(0);
+  const [hs, setHs] = useState(0);
+  const [tick, setTick] = useState(0);   // forces re-render each frame
+  const [btnActive, setBtnActive] = useState(false);
+
+  // ── Audio ──────────────────────────────────────────────────────────────────
+  const suiiRef = useRef<Audio.Sound | null>(null);
+  const goalRef = useRef<Audio.Sound | null>(null);
+
+  const render = useCallback(() => setTick((t) => (t + 1) & 0xffffff), []);
+
+  // Load high score + sounds once
+  useEffect(() => {
+    AsyncStorage.getItem('messi_hs').then((v) => v && setHs(+v));
+
+    Audio.setAudioModeAsync({
+      playsInSilentModeIOS: true,
+      allowsRecordingIOS: false,
+      staysActiveInBackground: false,
+    }).catch(() => {});
+
+    const load = async () => {
+      try {
+        const { sound } = await Audio.Sound.createAsync(
+          require('../../assets/sounds/suii.mp3'),
+          { shouldPlay: false },
+        );
+        suiiRef.current = sound;
+      } catch (_) {}
+      try {
+        const { sound } = await Audio.Sound.createAsync(
+          require('../../assets/sounds/goal.mp3'),
+          { shouldPlay: false },
+        );
+        goalRef.current = sound;
+      } catch (_) {}
+    };
+    load();
+
+    return () => {
+      suiiRef.current?.unloadAsync();
+      goalRef.current?.unloadAsync();
+    };
+  }, []);
+
+  // ── Game over ──────────────────────────────────────────────────────────────
+  const die = useCallback(() => {
+    phaseRef.current = 'dead';
+    if (loopRef.current) {
+      clearInterval(loopRef.current);
+      loopRef.current = null;
+    }
+    const s = scoreRef.current;
+    setPhase('dead');
+    setHs((prev) => {
+      if (s > prev) {
+        AsyncStorage.setItem('messi_hs', String(s));
+        return s;
+      }
+      return prev;
+    });
+    // Play SUII scream
+    suiiRef.current?.replayAsync().catch(() => {});
+  }, []);
+
+  // ── Start / restart ────────────────────────────────────────────────────────
+  const startGame = useCallback(() => {
+    if (loopRef.current) {
+      clearInterval(loopRef.current);
+      loopRef.current = null;
+    }
+    phaseRef.current = 'playing';
+    bY.current = PLAY_H / 2 - BIRD_SIZE / 2;
+    bV.current = FLAP_V;
+    bA.current = -18;
+    pipes.current = [];
+    spawnCD.current = 30;
+    eProjRef.current = null;
+    bProjRef.current = null;
+    scoreRef.current = 0;
+    passedRef.current = 0;
+    framesRef.current = 0;
+    speedRef.current = BASE_SPEED;
+    bg1.current = 0;
+    bg2.current = SW;
+    setScore(0);
+    setPhase('playing');
+    setBtnActive(false);
+  }, []);
+
+  // ── Tap / flap ─────────────────────────────────────────────────────────────
+  const handleTap = useCallback(() => {
+    if (phaseRef.current !== 'playing') {
+      startGame();
+      return;
+    }
+    bV.current = FLAP_V;
+    bA.current = -22;
+  }, [startGame]);
+
+  // ── Shoot football ─────────────────────────────────────────────────────────
+  const handleShoot = useCallback(() => {
+    if (!eProjRef.current?.active) return;
+    if (bProjRef.current?.active) return;
+    bProjRef.current = {
+      id: Date.now(),
+      x: BIRD_X + BIRD_SIZE,
+      y: bY.current + BIRD_SIZE / 2 - BALL_SIZE / 2,
+      active: true,
+      fading: false,
+    };
+  }, []);
+
+  // ── Main game loop ─────────────────────────────────────────────────────────
+  useEffect(() => {
+    if (phase !== 'playing') return;
+
+    loopRef.current = setInterval(() => {
+      if (phaseRef.current !== 'playing') return;
+
+      framesRef.current++;
+      const f = framesRef.current;
+      const spd = speedRef.current;
+
+      // Bird physics
+      bV.current = Math.min(bV.current + GRAVITY, 14);
+      bY.current += bV.current;
+      bA.current =
+        bV.current < 0
+          ? Math.max(bA.current - 3, -25)
+          : Math.min(bA.current + 2.5, 72);
+
+      // Ceiling / floor
+      if (bY.current < 0 || bY.current + BIRD_SIZE > PLAY_H) {
+        die();
+        return;
+      }
+
+      // Scrolling background
+      bg1.current -= BG_SPEED;
+      bg2.current -= BG_SPEED;
+      if (bg1.current <= -SW) bg1.current = bg2.current + SW - 1;
+      if (bg2.current <= -SW) bg2.current = bg1.current + SW - 1;
+
+      // Spawn pipes on a timer that adapts to current speed
+      spawnCD.current--;
+      if (spawnCD.current <= 0) {
+        pipes.current.push(makePipe());
+        spawnCD.current = Math.round(185 / spd);
+      }
+
+      // Move pipes, detect collision & score
+      const surviving: Pipe[] = [];
+      for (const p of pipes.current) {
+        p.x -= spd;
+
+        // Score: right edge of pipe crosses bird's x
+        if (
+          p.x + PIPE_WIDTH < BIRD_X &&
+          p.x + PIPE_WIDTH + spd >= BIRD_X
+        ) {
+          scoreRef.current++;
+          passedRef.current++;
+          setScore(scoreRef.current);
+
+          // Increase difficulty every 5 points
+          if (scoreRef.current % 5 === 0) {
+            speedRef.current = Math.min(
+              BASE_SPEED + scoreRef.current * 0.055,
+              7.2,
+            );
+            // Adjust spawn countdown to new speed
+            spawnCD.current = Math.min(
+              spawnCD.current,
+              Math.round(185 / speedRef.current),
+            );
+          }
+
+          // Projectile system: after 20 s (≈1200 frames) and 10 pipes cleared,
+          // each pipe has a 40% chance to fire a 😡 once (and only once).
+          if (
+            f >= 1200 &&
+            passedRef.current >= 10 &&
+            !p.hasShot &&
+            !eProjRef.current?.active &&
+            Math.random() < 0.4
+          ) {
+            p.hasShot = true;
+            eProjRef.current = {
+              id: Date.now(),
+              x: p.x + PIPE_WIDTH / 2 - ENEMY_SIZE / 2,
+              y: p.topH + PIPE_GAP / 2 - ENEMY_SIZE / 2,
+              active: true,
+            };
+            setBtnActive(true);
+          }
+        }
+
+        // Collision with pipe (shrink bird hitbox a touch for fairness)
+        const bL = BIRD_X + 10;
+        const bR = BIRD_X + BIRD_SIZE - 10;
+        const bT = bY.current + 10;
+        const bB = bY.current + BIRD_SIZE - 10;
+
+        if (bR > p.x && bL < p.x + PIPE_WIDTH) {
+          if (bT < p.topH || bB > p.topH + PIPE_GAP) {
+            die();
+            return;
+          }
+        }
+
+        if (p.x > -PIPE_WIDTH) surviving.push(p);
+      }
+      pipes.current = surviving;
+
+      // ── Enemy projectile 😡 – moves left slowly ─────────────────────────
+      const ep = eProjRef.current;
+      if (ep?.active) {
+        ep.x -= ENEMY_SPEED;
+
+        // Hit bird?
+        if (
+          ep.x + ENEMY_SIZE > BIRD_X + 8 &&
+          ep.x < BIRD_X + BIRD_SIZE - 8 &&
+          ep.y + ENEMY_SIZE > bY.current + 8 &&
+          ep.y < bY.current + BIRD_SIZE - 8
+        ) {
+          die();
+          return;
+        }
+
+        // Went off screen left
+        if (ep.x < -70) {
+          eProjRef.current = null;
+          setBtnActive(false);
+        }
+      }
+
+      // ── Ball projectile ⚽ – moves right fast ────────────────────────────
+      const bp = bProjRef.current;
+      if (bp?.active && !bp.fading) {
+        bp.x += BALL_SPEED;
+
+        // Collision with enemy 😡?
+        const e = eProjRef.current;
+        if (e?.active) {
+          const cx1 = bp.x + BALL_SIZE / 2;
+          const cy1 = bp.y + BALL_SIZE / 2;
+          const cx2 = e.x + ENEMY_SIZE / 2;
+          const cy2 = e.y + ENEMY_SIZE / 2;
+          if (Math.abs(cx1 - cx2) < 38 && Math.abs(cy1 - cy2) < 38) {
+            // HIT! Destroy 😡, fade ⚽, play goal sound
+            e.active = false;
+            bp.fading = true;
+            setBtnActive(false);
+            goalRef.current?.replayAsync().catch(() => {});
+            setTimeout(() => {
+              bProjRef.current = null;
+            }, 450);
+          }
+        }
+
+        // Ball off screen right
+        if (bp.x > SW + 80) bProjRef.current = null;
+      }
+
+      render();
+    }, 16); // ~60 fps
+
+    return () => {
+      if (loopRef.current) clearInterval(loopRef.current);
+    };
+  }, [phase, die, render]);
+
+  // ── Snapshot ref values for render ────────────────────────────────────────
+  const birdY = bY.current;
+  const birdAngle = bA.current;
+  const renderPipes = pipes.current.slice();
+  const eProj = eProjRef.current;
+  const bProj = bProjRef.current;
+  const bg1x = bg1.current;
+  const bg2x = bg2.current;
+
+  const topPad = Platform.OS === 'web' ? 67 : insets.top;
+
+  return (
+    <Pressable style={styles.container} onPress={handleTap}>
+
+        {/* ─── Scrolling stadium background ─── */}
+        <Image
+          source={require('../../assets/images/stadium_bg.png')}
+          style={[styles.bgImg, { left: bg1x }]}
+          resizeMode="cover"
+        />
+        <Image
+          source={require('../../assets/images/stadium_bg.png')}
+          style={[styles.bgImg, { left: bg2x }]}
+          resizeMode="cover"
+        />
+
+        {/* ─── Pipes (iShowSpeed obstacles) ─── */}
+        {renderPipes.map((p) => (
+          <View key={p.id}>
+            {/* Top pipe */}
+            <View style={[styles.pipeTop, { left: p.x, height: p.topH }]}>
+              <Image
+                source={require('../../assets/images/speed_face.png')}
+                style={styles.faceBottom}
+                resizeMode="cover"
+              />
+            </View>
+            {/* Bottom pipe */}
+            <View
+              style={[
+                styles.pipeBottom,
+                {
+                  left: p.x,
+                  top: p.topH + PIPE_GAP,
+                  height: PLAY_H - p.topH - PIPE_GAP,
+                },
+              ]}
+            >
+              <Image
+                source={require('../../assets/images/speed_face.png')}
+                style={styles.faceTop}
+                resizeMode="cover"
+              />
+            </View>
+          </View>
+        ))}
+
+        {/* ─── Ground ─── */}
+        <View style={styles.ground} />
+
+        {/* ─── Messi Bird ─── */}
+        <View
+          style={[
+            styles.bird,
+            {
+              top: birdY,
+              transform: [{ rotate: `${birdAngle}deg` }],
+            },
+          ]}
+        >
+          <Image
+            source={require('../../assets/images/messi_bird.png')}
+            style={{ width: BIRD_SIZE, height: BIRD_SIZE }}
+            resizeMode="contain"
+          />
+        </View>
+
+        {/* ─── Enemy projectile 😡 ─── */}
+        {eProj?.active && (
+          <View style={[styles.proj, { left: eProj.x, top: eProj.y }]}>
+            <Text style={styles.emojiEnemy}>😡</Text>
+          </View>
+        )}
+
+        {/* ─── Ball projectile ⚽ ─── */}
+        {bProj?.active && (
+          <View
+            style={[
+              styles.proj,
+              {
+                left: bProj.x,
+                top: bProj.y,
+                opacity: bProj.fading ? 0.25 : 1,
+              },
+            ]}
+          >
+            <Text style={styles.emojiBall}>⚽</Text>
+          </View>
+        )}
+
+        {/* ─── HUD ─── */}
+        <Text style={[styles.scoreText, { top: topPad + 10 }]}>
+          {score}
+        </Text>
+        <Text style={[styles.hsText, { top: topPad + 14 }]}>
+          🏆 {hs}
+        </Text>
+
+        {/* ─── Shoot button ⚽ ─── */}
+        <TouchableOpacity
+          style={[
+            styles.shootBtn,
+            {
+              bottom: GROUND_H + 18,
+              opacity: btnActive ? 1 : 0.22,
+            },
+          ]}
+          onPress={handleShoot}
+          activeOpacity={0.65}
+          disabled={!btnActive}
+        >
+          <Text style={styles.shootBtnEmoji}>⚽</Text>
+        </TouchableOpacity>
+
+        {/* ─── Overlay: idle / dead ─── */}
+        {phase !== 'playing' && (
+          <View style={styles.overlay}>
+            {phase === 'idle' ? (
+              <>
+                <Image
+                  source={require('../../assets/images/messi_bird.png')}
+                  style={styles.idleBird}
+                  resizeMode="contain"
+                />
+                <Text style={styles.titleText}>Messi Bird</Text>
+                <View style={styles.pillBox}>
+                  <Text style={styles.pillText}>⚽  Toque para começar</Text>
+                </View>
+                {hs > 0 && (
+                  <Text style={styles.overlayHs}>🏆  Recorde: {hs}</Text>
+                )}
+              </>
+            ) : (
+              <>
+                <Text style={styles.gameOverText}>Game Over!</Text>
+                <Text style={styles.finalScore}>Pontuação: {score}</Text>
+                <Text style={styles.overlayHs}>🏆  Recorde: {hs}</Text>
+                <View style={styles.pillBox}>
+                  <Text style={styles.pillText}>Toque para recomeçar</Text>
+                </View>
+              </>
+            )}
+          </View>
+        )}
+    </Pressable>
+  );
+}
+
+// ─── Styles ──────────────────────────────────────────────────────────────────
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: '#0d1b2a',
+    overflow: 'hidden',
+  },
+  bgImg: {
+    position: 'absolute',
+    top: 0,
+    width: SW,
+    height: SH,
+  },
+
+  // Pipes
+  pipeTop: {
+    position: 'absolute',
+    top: 0,
+    width: PIPE_WIDTH,
+    backgroundColor: '#15803d',
+    borderRightWidth: 4,
+    borderLeftWidth: 4,
+    borderColor: '#166534',
+    overflow: 'hidden',
+  },
+  pipeBottom: {
+    position: 'absolute',
+    width: PIPE_WIDTH,
+    backgroundColor: '#15803d',
+    borderRightWidth: 4,
+    borderLeftWidth: 4,
+    borderColor: '#166534',
+    overflow: 'hidden',
+  },
+  faceBottom: {
+    position: 'absolute',
+    bottom: 0,
+    left: -6,
+    width: PIPE_WIDTH + 12,
+    height: 76,
+  },
+  faceTop: {
+    position: 'absolute',
+    top: 0,
+    left: -6,
+    width: PIPE_WIDTH + 12,
+    height: 76,
+  },
+
+  // Ground
+  ground: {
+    position: 'absolute',
+    bottom: 0,
+    width: SW,
+    height: GROUND_H,
+    backgroundColor: '#14532d',
+    borderTopWidth: 5,
+    borderTopColor: '#16a34a',
+  },
+
+  // Bird
+  bird: {
+    position: 'absolute',
+    left: BIRD_X,
+    width: BIRD_SIZE,
+    height: BIRD_SIZE,
+  },
+
+  // Projectiles
+  proj: {
+    position: 'absolute',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  emojiEnemy: { fontSize: 38 },
+  emojiBall: { fontSize: 34 },
+
+  // HUD
+  scoreText: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    textAlign: 'center',
+    fontSize: 58,
+    fontWeight: '900',
+    color: '#ffffff',
+    textShadowColor: 'rgba(0,0,0,0.85)',
+    textShadowOffset: { width: 2, height: 2 },
+    textShadowRadius: 8,
+  },
+  hsText: {
+    position: 'absolute',
+    right: 18,
+    fontSize: 17,
+    fontWeight: '700',
+    color: '#fbbf24',
+    textShadowColor: 'rgba(0,0,0,0.6)',
+    textShadowOffset: { width: 1, height: 1 },
+    textShadowRadius: 4,
+  },
+
+  // Shoot button
+  shootBtn: {
+    position: 'absolute',
+    right: 20,
+    width: 74,
+    height: 74,
+    backgroundColor: 'rgba(0,0,0,0.5)',
+    borderRadius: 37,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2.5,
+    borderColor: 'rgba(255,255,255,0.3)',
+  },
+  shootBtnEmoji: { fontSize: 38 },
+
+  // Overlay
+  overlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(0,0,0,0.62)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 14,
+  },
+  idleBird: {
+    width: 108,
+    height: 108,
+    marginBottom: 4,
+  },
+  titleText: {
+    fontSize: 52,
+    fontWeight: '900',
+    color: '#ffffff',
+    letterSpacing: 1.5,
+    textShadowColor: 'rgba(0,0,0,0.7)',
+    textShadowOffset: { width: 2, height: 2 },
+    textShadowRadius: 10,
+  },
+  pillBox: {
+    backgroundColor: 'rgba(255,255,255,0.15)',
+    paddingHorizontal: 24,
+    paddingVertical: 10,
+    borderRadius: 24,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,255,255,0.3)',
+    marginTop: 4,
+  },
+  pillText: {
+    fontSize: 17,
+    color: '#f3f4f6',
+    fontWeight: '700',
+    letterSpacing: 0.5,
+  },
+  overlayHs: {
+    fontSize: 22,
+    color: '#fbbf24',
+    fontWeight: '700',
+    textShadowColor: 'rgba(0,0,0,0.5)',
+    textShadowOffset: { width: 1, height: 1 },
+    textShadowRadius: 3,
+  },
+  gameOverText: {
+    fontSize: 50,
+    fontWeight: '900',
+    color: '#ef4444',
+    textShadowColor: 'rgba(0,0,0,0.7)',
+    textShadowOffset: { width: 2, height: 2 },
+    textShadowRadius: 10,
+    letterSpacing: 1,
+  },
+  finalScore: {
+    fontSize: 30,
+    color: '#ffffff',
+    fontWeight: '700',
+  },
+});
